@@ -30,6 +30,7 @@
 #define REMOTE_MAX_WS_CTRL_BYTES      125
 #define REMOTE_MAX_WRITE_QUEUE_BYTES  (4 * 1024 * 1024)
 #define REMOTE_MAX_WRITE_QUEUE_FRAMES 512
+#define REMOTE_NONCE_HISTORY          4096
 
 struct status_listener {
   remote_server_status_cb cb;
@@ -67,6 +68,7 @@ struct remote_client {
   uint8_t                          session_key[REMOTE_CRYPTO_KEY_BYTES];
   struct remote_secretstream_state tx_stream;
   struct remote_secretstream_state rx_stream;
+  uint8_t                          tx_stream_hdr[REMOTE_CRYPTO_STREAM_HDR_BYTES];
   bool                             rx_header_received;
   int                              challenge_stage; // 0=wait C, 1=wait S, 2=OCA
   uint8_t                          server_challenge[REMOTE_CRYPTO_CHALLENGE_BYTES];
@@ -108,6 +110,14 @@ struct remote_server {
   char                   *pending_client_name;
   uint8_t                 pending_qr_secret[REMOTE_CRYPTO_QR_SECRET_BYTES];
   char                    pending_qr_hex[REMOTE_CRYPTO_QR_HEX_LEN + 1];
+
+  // Reflection defense: recently issued server stream headers and challenges
+  uint8_t                 recent_tx_headers[REMOTE_NONCE_HISTORY][REMOTE_CRYPTO_STREAM_HDR_BYTES];
+  size_t                  recent_tx_headers_idx;
+  size_t                  recent_tx_headers_cnt;
+  uint8_t                 recent_challenges[REMOTE_NONCE_HISTORY][REMOTE_CRYPTO_CHALLENGE_BYTES];
+  size_t                  recent_challenges_idx;
+  size_t                  recent_challenges_cnt;
 };
 
 static void client_read_start(struct remote_client *client);
@@ -662,6 +672,68 @@ static const struct remote_oca_auth_callbacks AUTH_CALLBACKS = {
 
 // --- Secure Stream Decryption & Challenge-Response ---
 
+static void record_token(
+  uint8_t       *ring,
+  size_t        *idx,
+  size_t        *cnt,
+  const uint8_t *token,
+  size_t         token_len
+) {
+  memcpy(ring + (*idx * token_len), token, token_len);
+  *idx = (*idx + 1) % REMOTE_NONCE_HISTORY;
+  if (*cnt < REMOTE_NONCE_HISTORY)
+    (*cnt)++;
+}
+
+static bool token_in_ring(
+  const uint8_t *ring,
+  size_t         cnt,
+  const uint8_t *needle,
+  size_t         token_len
+) {
+  for (size_t i = 0; i < cnt; i++) {
+    if (memcmp(ring + (i * token_len), needle, token_len) == 0)
+      return true;
+  }
+  return false;
+}
+
+static bool is_server_tx_header(
+  struct remote_server *server,
+  const uint8_t        *hdr
+) {
+  for (GList *l = server->clients; l; l = l->next) {
+    struct remote_client *c = l->data;
+    if (c->is_secure &&
+        memcmp(c->tx_stream_hdr, hdr, REMOTE_CRYPTO_STREAM_HDR_BYTES) == 0)
+      return true;
+  }
+  return token_in_ring(
+    &server->recent_tx_headers[0][0],
+    server->recent_tx_headers_cnt,
+    hdr,
+    REMOTE_CRYPTO_STREAM_HDR_BYTES
+  );
+}
+
+static bool is_server_challenge(
+  struct remote_server *server,
+  const uint8_t        *challenge
+) {
+  for (GList *l = server->clients; l; l = l->next) {
+    struct remote_client *c = l->data;
+    if (c->is_secure &&
+        memcmp(c->server_challenge, challenge, REMOTE_CRYPTO_CHALLENGE_BYTES) == 0)
+      return true;
+  }
+  return token_in_ring(
+    &server->recent_challenges[0][0],
+    server->recent_challenges_cnt,
+    challenge,
+    REMOTE_CRYPTO_CHALLENGE_BYTES
+  );
+}
+
 static bool process_secure_binary_payload(
   struct remote_client *client,
   const uint8_t        *data,
@@ -677,6 +749,11 @@ static bool process_secure_binary_payload(
   if (!client->rx_header_received) {
     if (client->cipher_buf->len < REMOTE_CRYPTO_STREAM_HDR_BYTES)
       return true;
+
+    if (is_server_tx_header(server, client->cipher_buf->data)) {
+      g_warning("remote_server: Rejected reflected server secretstream header");
+      return false;
+    }
 
     if (!remote_crypto_stream_init_pull(
           &client->rx_stream,
@@ -729,11 +806,10 @@ static bool process_secure_binary_payload(
     }
   }
 
-  // Stage 0: Expect 32-byte client challenge (must differ from server_challenge)
+  // Stage 0: Expect 32-byte client challenge (must differ from server challenges)
   if (client->challenge_stage == 0 &&
       client->plain_buf->len >= REMOTE_CRYPTO_CHALLENGE_BYTES) {
-    if (memcmp(client->plain_buf->data, client->server_challenge,
-               REMOTE_CRYPTO_CHALLENGE_BYTES) == 0) {
+    if (is_server_challenge(server, client->plain_buf->data)) {
       g_warning("remote_server: Reflection attack in challenge stage 0");
       return false;
     }
@@ -988,12 +1064,27 @@ static bool handle_ws_handshake(struct remote_client *client) {
         )) {
       return false;
     }
+    memcpy(client->tx_stream_hdr, stream_hdr, sizeof(stream_hdr));
+    record_token(
+      &server->recent_tx_headers[0][0],
+      &server->recent_tx_headers_idx,
+      &server->recent_tx_headers_cnt,
+      stream_hdr,
+      sizeof(stream_hdr)
+    );
     // 1. Send 24-byte secretstream header
     send_ws_frame(client, 0x02, stream_hdr, sizeof(stream_hdr));
 
     // 2. Send encrypted 32-byte server challenge
     remote_crypto_randombytes(
       client->server_challenge, sizeof(client->server_challenge)
+    );
+    record_token(
+      &server->recent_challenges[0][0],
+      &server->recent_challenges_idx,
+      &server->recent_challenges_cnt,
+      client->server_challenge,
+      sizeof(client->server_challenge)
     );
     client_send_secure_plain(
       client, client->server_challenge, sizeof(client->server_challenge)

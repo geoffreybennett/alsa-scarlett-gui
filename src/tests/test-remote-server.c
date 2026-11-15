@@ -685,7 +685,83 @@ int main(void) {
   close(fd);
   g_byte_array_unref(rx);
 
-  // 4. Verify legitimate client auth works end-to-end
+  // 4. Parallel & close-then-relay reflection attacks must BOTH fail
+  int fdA = -1, fdB = -1;
+  GByteArray *rxA = NULL, *rxB = NULL;
+  char *rA = ws_handshake(sec_port, sec_path, NULL, &fdA, &rxA);
+  char *rB = ws_handshake(sec_port, sec_path, NULL, &fdB, &rxB);
+  assert(strstr(rA, "101 Switching Protocols") != NULL);
+  assert(strstr(rB, "101 Switching Protocols") != NULL);
+  g_free(rA);
+  g_free(rB);
+
+  GByteArray *hdrA = g_byte_array_new(), *chalA = g_byte_array_new();
+  GByteArray *hdrB = g_byte_array_new(), *chalB = g_byte_array_new();
+  assert(ws_read_frames(fdA, rxA, 200, &op, hdrA, &closed) && hdrA->len == 24);
+  assert(ws_read_frames(fdA, rxA, 200, &op, chalA, &closed) && chalA->len > 2);
+  assert(ws_read_frames(fdB, rxB, 200, &op, hdrB, &closed) && hdrB->len == 24);
+  assert(ws_read_frames(fdB, rxB, 200, &op, chalB, &closed) && chalB->len > 2);
+
+  // 4a. Parallel relay B's header + challenge into A
+  GByteArray *relay_to_A = g_byte_array_new();
+  g_byte_array_append(relay_to_A, hdrB->data, hdrB->len);
+  g_byte_array_append(relay_to_A, chalB->data, chalB->len);
+  ws_send_masked(fdA, 0x82, relay_to_A->data, relay_to_A->len);
+  g_byte_array_unref(relay_to_A);
+
+  GByteArray *echoA = g_byte_array_new();
+  if (ws_read_frames(fdA, rxA, 150, &op, echoA, &closed)) {
+    GByteArray *relay_to_B = g_byte_array_new();
+    g_byte_array_append(relay_to_B, hdrA->data, hdrA->len);
+    g_byte_array_append(relay_to_B, chalA->data, chalA->len);
+    g_byte_array_append(relay_to_B, echoA->data, echoA->len);
+    ws_send_masked(fdB, 0x82, relay_to_B->data, relay_to_B->len);
+    g_byte_array_unref(relay_to_B);
+    pump_ms(50);
+  }
+  g_byte_array_unref(echoA);
+
+  if (remote_server_get_connected_client_count(server) > 0) {
+    fprintf(stderr, "FAIL: parallel reflection attack authenticated client B without client_sk!\n");
+    fails++;
+  }
+  close(fdA);
+  close(fdB);
+  g_byte_array_unref(rxA);
+  g_byte_array_unref(rxB);
+  pump_ms(30);
+
+  // 4b. Close-then-relay using captured header/challenge from closed A into fresh C
+  int fdC = -1;
+  GByteArray *rxC = NULL;
+  char *rC = ws_handshake(sec_port, sec_path, NULL, &fdC, &rxC);
+  assert(strstr(rC, "101 Switching Protocols") != NULL);
+  g_free(rC);
+  GByteArray *hdrC = g_byte_array_new(), *chalC = g_byte_array_new();
+  assert(ws_read_frames(fdC, rxC, 200, &op, hdrC, &closed) && hdrC->len == 24);
+  assert(ws_read_frames(fdC, rxC, 200, &op, chalC, &closed) && chalC->len > 2);
+
+  GByteArray *replay_to_C = g_byte_array_new();
+  g_byte_array_append(replay_to_C, hdrA->data, hdrA->len);
+  g_byte_array_append(replay_to_C, chalA->data, chalA->len);
+  ws_send_masked(fdC, 0x82, replay_to_C->data, replay_to_C->len);
+  g_byte_array_unref(replay_to_C);
+  GByteArray *echoC = g_byte_array_new();
+  if (ws_read_frames(fdC, rxC, 100, &op, echoC, &closed) && echoC->len > 0) {
+    fprintf(stderr, "FAIL: server reflected closed connection A header/challenge on fresh C!\n");
+    fails++;
+  }
+  g_byte_array_unref(echoC);
+  close(fdC);
+  g_byte_array_unref(rxC);
+  g_byte_array_unref(hdrC);
+  g_byte_array_unref(chalC);
+  g_byte_array_unref(hdrA);
+  g_byte_array_unref(chalA);
+  g_byte_array_unref(hdrB);
+  g_byte_array_unref(chalB);
+
+  // 5. Verify legitimate client auth works end-to-end
   int fdL = -1;
   GByteArray *rxL = NULL;
   char *rL = ws_handshake(sec_port, sec_path, NULL, &fdL, &rxL);
