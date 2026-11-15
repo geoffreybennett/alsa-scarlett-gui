@@ -6,6 +6,7 @@
 /src/alsa-scarlett-gui
 /src/alsa-scarlett-gui-resources.c
 /src/tests/test-biquad
+/src/tests/test-glow
 /src/tests/test-optional-state
 /src/tests/test-remote-crypto
 /src/tests/test-remote-server

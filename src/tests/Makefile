@@ -3,7 +3,7 @@
 
 PKG_CONFIG ?= pkg-config
 
-TESTS = test-biquad test-remote-crypto test-optional-state test-remote-server
+TESTS = test-biquad test-remote-crypto test-optional-state test-remote-server test-glow
 
 # The online update tests need the same libraries as the feature, so
 # they are only built when it is enabled
@@ -71,6 +71,9 @@ test-optional-state: test-optional-state.c ../optional-state.c ../optional-state
 
 test-remote-server: test-remote-server.c ../remote-server.c ../remote-server.h ../remote-crypto.c ../remote-crypto.h ../remote-oca.c ../remote-oca.h ../optional-state.c ../optional-state.h ../alsa.h
 	$(CC) $(GTK_CFLAGS) -o $@ test-remote-server.c ../remote-server.c ../remote-crypto.c ../remote-oca.c ../optional-state.c $(REMOTE_LIBS)
+
+test-glow: test-glow.c ../glow.c ../glow.h ../alsa.h
+	$(CC) $(GTK_CFLAGS) -o $@ test-glow.c ../glow.c $(LDFLAGS)
 
 test: $(TESTS)
 	@for t in $(TESTS); do echo "Running $$t..."; ./$$t || exit 1; done
