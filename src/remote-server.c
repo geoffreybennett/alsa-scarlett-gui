@@ -15,9 +15,16 @@
 #include "remote-oca.h"
 #include "remote-server.h"
 
-#define WS_GUID          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-#define PORT_RANGE_START 58322
-#define PORT_RANGE_END   59321
+#define WS_GUID                       "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+#define PORT_RANGE_START              58322
+#define PORT_RANGE_END                59321
+#define REMOTE_MAX_CLIENTS            16
+#define REMOTE_MAX_HTTP_HDR_BYTES     16384
+#define REMOTE_MAX_WS_BUF_BYTES       (2 * 1024 * 1024)
+#define REMOTE_MAX_WS_MSG_BYTES       (2 * 1024 * 1024)
+#define REMOTE_MAX_WS_CTRL_BYTES      125
+#define REMOTE_MAX_WRITE_QUEUE_BYTES  (4 * 1024 * 1024)
+#define REMOTE_MAX_WRITE_QUEUE_FRAMES 512
 
 struct status_listener {
   remote_server_status_cb cb;
@@ -27,6 +34,7 @@ struct status_listener {
 struct remote_client {
   int                              ref_count;
   bool                             closing;
+  bool                             close_after_write;
   bool                             is_secure;
   struct remote_server            *server;
   GSocketConnection               *connection;
@@ -41,6 +49,7 @@ struct remote_client {
 
   GQueue                          *write_queue; // queue of GBytes *
   GBytes                          *current_write;
+  size_t                           queued_write_bytes;
   bool                             is_writing;
 
   bool                             handshake_done;
@@ -152,6 +161,9 @@ static void on_write_complete(
   );
 
   if (client->current_write) {
+    size_t sz = g_bytes_get_size(client->current_write);
+    client->queued_write_bytes = (client->queued_write_bytes >= sz) ?
+      client->queued_write_bytes - sz : 0;
     g_bytes_unref(client->current_write);
     client->current_write = NULL;
   }
@@ -161,6 +173,12 @@ static void on_write_complete(
     g_clear_error(&err);
     if (!client->closing)
       client_close(client);
+    client_unref(client);
+    return;
+  }
+
+  if (client->close_after_write && g_queue_is_empty(client->write_queue)) {
+    client_close(client);
     client_unref(client);
     return;
   }
@@ -199,6 +217,16 @@ static void client_queue_bytes(struct remote_client *client, GBytes *bytes) {
       g_bytes_unref(bytes);
     return;
   }
+  size_t sz = g_bytes_get_size(bytes);
+  if (!client->close_after_write &&
+      (client->queued_write_bytes + sz > REMOTE_MAX_WRITE_QUEUE_BYTES ||
+       g_queue_get_length(client->write_queue) >= REMOTE_MAX_WRITE_QUEUE_FRAMES)) {
+    g_warning("remote_server: Closing slow client (write queue limit exceeded)");
+    g_bytes_unref(bytes);
+    client_close(client);
+    return;
+  }
+  client->queued_write_bytes += sz;
   g_queue_push_tail(client->write_queue, bytes);
   client_flush_writes(client);
 }
@@ -628,6 +656,10 @@ static bool process_secure_binary_payload(
   size_t                len
 ) {
   struct remote_server *server = client->server;
+  if (client->cipher_buf->len + len > REMOTE_MAX_WS_MSG_BYTES) {
+    g_warning("remote_server: cipher_buf exceeded maximum size");
+    return false;
+  }
   g_byte_array_append(client->cipher_buf, data, (guint)len);
 
   if (!client->rx_header_received) {
@@ -676,8 +708,13 @@ static bool process_secure_binary_payload(
     }
 
     g_byte_array_remove_range(client->cipher_buf, 0, 2 + clen);
-    if (plain_len > 0)
+    if (plain_len > 0) {
+      if (client->plain_buf->len + plain_len > REMOTE_MAX_WS_MSG_BYTES) {
+        g_warning("remote_server: plain_buf exceeded maximum size");
+        return false;
+      }
       g_byte_array_append(client->plain_buf, plain_chunk, (guint)plain_len);
+    }
   }
 
   // Stage 0: Expect 32-byte client challenge (must differ from server_challenge)
@@ -754,6 +791,8 @@ static void send_http_error_and_close(
   struct remote_client *client,
   const char           *status_line
 ) {
+  client->close_after_write = true;
+  g_byte_array_set_size(client->ws_buf, 0);
   char *resp = g_strdup_printf(
     "HTTP/1.1 %s\r\n"
     "Content-Length: 0\r\n"
@@ -770,12 +809,18 @@ static bool handle_ws_handshake(struct remote_client *client) {
 
   const char *hdr_end = g_strstr_len(raw, raw_len, "\r\n\r\n");
   if (!hdr_end) {
-    if (client->ws_buf->len > 16384)
-      return false;
+    if (client->ws_buf->len > REMOTE_MAX_HTTP_HDR_BYTES) {
+      send_http_error_and_close(client, "431 Request Header Fields Too Large");
+      return true;
+    }
     return true;
   }
 
   size_t hdr_bytes = (size_t)(hdr_end - raw) + 4;
+  if (hdr_bytes > REMOTE_MAX_HTTP_HDR_BYTES) {
+    send_http_error_and_close(client, "431 Request Header Fields Too Large");
+    return true;
+  }
   char *headers = g_strndup(raw, hdr_end - raw);
   char **lines = g_strsplit(headers, "\r\n", -1);
   g_free(headers);
@@ -803,9 +848,12 @@ static bool handle_ws_handshake(struct remote_client *client) {
 
   char *sec_key = NULL;
   char *sec_proto = NULL;
+  bool has_origin = false;
 
   for (int i = 1; lines[i]; i++) {
-    if (g_ascii_strncasecmp(lines[i], "Sec-WebSocket-Key:", 18) == 0) {
+    if (g_ascii_strncasecmp(lines[i], "Origin:", 7) == 0) {
+      has_origin = true;
+    } else if (g_ascii_strncasecmp(lines[i], "Sec-WebSocket-Key:", 18) == 0) {
       const char *v = lines[i] + 18;
       while (*v == ' ' || *v == '\t')
         v++;
@@ -827,12 +875,21 @@ static bool handle_ws_handshake(struct remote_client *client) {
   }
   g_strfreev(lines);
 
+  if (has_origin) {
+    g_warning("remote_server: Rejected cross-origin WebSocket request");
+    g_free(req_path);
+    g_free(sec_key);
+    g_free(sec_proto);
+    send_http_error_and_close(client, "403 Forbidden");
+    return true;
+  }
+
   if (!sec_key || !*sec_key) {
     g_free(req_path);
     g_free(sec_key);
     g_free(sec_proto);
     send_http_error_and_close(client, "426 Upgrade Required");
-    return false;
+    return true;
   }
 
   struct remote_server *server = client->server;
@@ -850,7 +907,7 @@ static bool handle_ws_handshake(struct remote_client *client) {
       g_free(sec_key);
       g_free(sec_proto);
       send_http_error_and_close(client, "400 Bad Request");
-      return false;
+      return true;
     }
 
     char norm_hex[REMOTE_CRYPTO_PK_BYTES * 2 + 1];
@@ -866,7 +923,7 @@ static bool handle_ws_handshake(struct remote_client *client) {
       g_free(sec_key);
       g_free(sec_proto);
       send_http_error_and_close(client, "403 Forbidden");
-      return false;
+      return true;
     }
 
     if (known_name && *known_name) {
@@ -884,7 +941,7 @@ static bool handle_ws_handshake(struct remote_client *client) {
       g_free(sec_key);
       g_free(sec_proto);
       send_http_error_and_close(client, "500 Internal Server Error");
-      return false;
+      return true;
     }
   }
 
@@ -944,6 +1001,10 @@ static bool dispatch_ws_message(
     if (client->is_secure)
       return process_secure_binary_payload(client, payload, len);
 
+    if (client->plain_buf->len + len > REMOTE_MAX_WS_MSG_BYTES) {
+      g_warning("remote_server: plain_buf exceeded maximum size");
+      return false;
+    }
     g_byte_array_append(client->plain_buf, payload, (guint)len);
     return remote_oca_process_buffer(
       client->oca_session,
@@ -971,7 +1032,7 @@ static bool dispatch_ws_message(
 static bool parse_ws_frames(struct remote_client *client) {
   GByteArray *buf = client->ws_buf;
 
-  while (!client->closing && buf->len >= 2) {
+  while (!client->closing && !client->close_after_write && buf->len >= 2) {
     uint8_t b0 = buf->data[0];
     uint8_t b1 = buf->data[1];
     bool fin = (b0 & 0x80) != 0;
@@ -993,10 +1054,35 @@ static bool parse_ws_frames(struct remote_client *client) {
       uint64_t l64;
       memcpy(&l64, buf->data + 2, 8);
       l64 = GUINT64_FROM_BE(l64);
-      if (l64 > 2 * 1024 * 1024)
+      if (l64 > REMOTE_MAX_WS_MSG_BYTES)
         return false;
       payload_len = (size_t)l64;
       header_len = 10;
+    }
+
+    if (payload_len > REMOTE_MAX_WS_MSG_BYTES)
+      return false;
+
+    if (opcode >= 0x08) {
+      if (opcode > 0x0A || !fin || payload_len > REMOTE_MAX_WS_CTRL_BYTES)
+        return false;
+    } else if (opcode <= 0x02) {
+      if (!fin) {
+        size_t projected = (opcode != 0x00) ?
+          payload_len : client->ws_frag_buf->len + payload_len;
+        if ((opcode != 0x00 && client->ws_frag_opcode != 0) ||
+            (opcode == 0x00 && client->ws_frag_opcode == 0) ||
+            projected > REMOTE_MAX_WS_MSG_BYTES)
+          return false;
+      } else if (opcode == 0x00) {
+        if (client->ws_frag_opcode == 0 ||
+            client->ws_frag_buf->len + payload_len > REMOTE_MAX_WS_MSG_BYTES)
+          return false;
+      } else if (client->ws_frag_opcode != 0) {
+        return false;
+      }
+    } else {
+      return false;
     }
 
     size_t mask_len = masked ? 4 : 0;
@@ -1031,9 +1117,11 @@ static bool parse_ws_frames(struct remote_client *client) {
     } else if (opcode == 0x00) {
       if (payload_len > 0)
         g_byte_array_append(client->ws_frag_buf, payload_copy, (guint)payload_len);
+      uint8_t frag_op = client->ws_frag_opcode;
+      client->ws_frag_opcode = 0;
       ok = dispatch_ws_message(
         client,
-        client->ws_frag_opcode,
+        frag_op,
         client->ws_frag_buf->data,
         client->ws_frag_buf->len
       );
@@ -1069,13 +1157,20 @@ static void on_read_complete(
     return;
   }
 
+  if (client->ws_buf->len + (size_t)bytes > REMOTE_MAX_WS_BUF_BYTES) {
+    g_warning("remote_server: WebSocket read buffer exceeded maximum size");
+    client_close(client);
+    client_unref(client);
+    return;
+  }
   g_byte_array_append(client->ws_buf, client->rx_tmp, (guint)bytes);
 
   bool ok = true;
   if (!client->handshake_done)
     ok = handle_ws_handshake(client);
 
-  if (ok && client->handshake_done && client->ws_buf->len > 0)
+  if (ok && client->handshake_done && !client->close_after_write &&
+      client->ws_buf->len > 0)
     ok = parse_ws_frames(client);
 
   if (!ok && !client->closing) {
@@ -1084,7 +1179,7 @@ static void on_read_complete(
     return;
   }
 
-  if (!client->closing)
+  if (!client->closing && !client->close_after_write)
     client_read_start(client);
 
   client_unref(client);
@@ -1136,6 +1231,15 @@ static void accept_client_connection(
   GSocketConnection    *connection,
   bool                  is_secure
 ) {
+  if (g_list_length(server->clients) >= REMOTE_MAX_CLIENTS) {
+    g_warning(
+      "remote_server: Max concurrent clients (%d) reached, rejecting connection",
+      REMOTE_MAX_CLIENTS
+    );
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+    return;
+  }
+
   struct remote_client *client = g_malloc0(sizeof(struct remote_client));
   client->ref_count = 1;
   client->is_secure = is_secure;

@@ -3,7 +3,7 @@
 
 PKG_CONFIG ?= pkg-config
 
-TESTS = test-biquad test-remote-crypto test-optional-state
+TESTS = test-biquad test-remote-crypto test-optional-state test-remote-server
 
 # The online update tests need the same libraries as the feature, so
 # they are only built when it is enabled
@@ -17,6 +17,7 @@ CFLAGS = -I.. -Wall -Werror $(shell $(PKG_CONFIG) --cflags glib-2.0)
 GTK_CFLAGS = -I.. -Wall -Werror $(shell $(PKG_CONFIG) --cflags glib-2.0 gio-2.0 gtk4 alsa)
 LDFLAGS = -lm -ldl $(shell $(PKG_CONFIG) --libs glib-2.0)
 GLIB_LIBS = $(shell $(PKG_CONFIG) --libs glib-2.0)
+REMOTE_LIBS = -lm -ldl $(shell $(PKG_CONFIG) --libs glib-2.0 gio-2.0 gtk4)
 
 ONLINE_PKGS = gtk4 alsa libsoup-3.0 json-glib-1.0
 ONLINE_CFLAGS = -DHAVE_ONLINE_UPDATE \
@@ -67,6 +68,9 @@ test-remote-crypto: test-remote-crypto.c ../remote-crypto.c ../remote-crypto.h
 
 test-optional-state: test-optional-state.c ../optional-state.c ../optional-state.h ../alsa.h
 	$(CC) $(GTK_CFLAGS) -o $@ test-optional-state.c ../optional-state.c $(GLIB_LIBS)
+
+test-remote-server: test-remote-server.c ../remote-server.c ../remote-server.h ../remote-crypto.c ../remote-crypto.h ../remote-oca.c ../remote-oca.h ../optional-state.c ../optional-state.h ../alsa.h
+	$(CC) $(GTK_CFLAGS) -o $@ test-remote-server.c ../remote-server.c ../remote-crypto.c ../remote-oca.c ../optional-state.c $(REMOTE_LIBS)
 
 test: $(TESTS)
 	@for t in $(TESTS); do echo "Running $$t..."; ./$$t || exit 1; done

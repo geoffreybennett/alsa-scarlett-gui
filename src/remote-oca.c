@@ -14,6 +14,8 @@
 #define ONO_SUBSCRIPTION_MANAGER 4
 #define ONO_AUTH_AGENT           14
 #define ONO_ROOT_BLOCK           100
+#define OCA_MAX_SUBSCRIPTIONS    256
+#define OCA_MAX_SUBSCRIPTION_CTX 4096
 
 enum oca_node_kind {
   NODE_DEVICE_MANAGER,
@@ -1814,6 +1816,42 @@ static uint8_t dispatch_device_manager(
   return OCA_STATUS_NOT_IMPLEMENTED;
 }
 
+static uint8_t add_oca_subscription(
+  struct remote_oca_session *session,
+  uint32_t                   emitter_ono,
+  uint16_t                   ev_level,
+  uint16_t                   ev_idx,
+  bool                       filter_property,
+  uint16_t                   prop_level,
+  uint16_t                   prop_idx,
+  uint32_t                   sub_ono,
+  uint16_t                   sub_level,
+  uint16_t                   sub_idx,
+  uint8_t                   *ctx,
+  uint16_t                   ctx_len
+) {
+  if (ctx_len > OCA_MAX_SUBSCRIPTION_CTX ||
+      g_list_length(session->subscriptions) >= OCA_MAX_SUBSCRIPTIONS) {
+    g_free(ctx);
+    return OCA_STATUS_OUT_OF_RANGE;
+  }
+
+  struct oca_subscription *sub = g_malloc0(sizeof(struct oca_subscription));
+  sub->emitter_ono = emitter_ono;
+  sub->event_def_level = ev_level;
+  sub->event_index = ev_idx;
+  sub->filter_property = filter_property;
+  sub->prop_def_level = prop_level;
+  sub->prop_index = prop_idx;
+  sub->sub_ono = sub_ono;
+  sub->sub_def_level = sub_level;
+  sub->sub_method_idx = sub_idx;
+  sub->context = ctx;
+  sub->context_len = ctx_len;
+  session->subscriptions = g_list_append(session->subscriptions, sub);
+  return OCA_STATUS_OK;
+}
+
 static uint8_t dispatch_subscription_manager(
   struct remote_oca_session *session,
   uint16_t                   def_level,
@@ -1855,17 +1893,12 @@ static uint8_t dispatch_subscription_manager(
         return OCA_STATUS_PARAMETER_ERROR;
       }
 
-      struct oca_subscription *sub = g_malloc0(sizeof(struct oca_subscription));
-      sub->emitter_ono = emitter_ono;
-      sub->event_def_level = ev_level;
-      sub->event_index = ev_idx;
-      sub->filter_property = false;
-      sub->sub_ono = sub_ono;
-      sub->sub_def_level = sub_level;
-      sub->sub_method_idx = sub_idx;
-      sub->context = ctx;
-      sub->context_len = ctx_len;
-      session->subscriptions = g_list_append(session->subscriptions, sub);
+      uint8_t st = add_oca_subscription(
+        session, emitter_ono, ev_level, ev_idx, false, 0, 0,
+        sub_ono, sub_level, sub_idx, ctx, ctx_len
+      );
+      if (st != OCA_STATUS_OK)
+        return st;
 
       *out_pcount = 0;
       return OCA_STATUS_OK;
@@ -1911,19 +1944,12 @@ static uint8_t dispatch_subscription_manager(
         return OCA_STATUS_PARAMETER_ERROR;
       }
 
-      struct oca_subscription *sub = g_malloc0(sizeof(struct oca_subscription));
-      sub->emitter_ono = emitter_ono;
-      sub->event_def_level = 1;
-      sub->event_index = 1;
-      sub->filter_property = true;
-      sub->prop_def_level = prop_level;
-      sub->prop_index = prop_idx;
-      sub->sub_ono = sub_ono;
-      sub->sub_def_level = sub_level;
-      sub->sub_method_idx = sub_idx;
-      sub->context = ctx;
-      sub->context_len = ctx_len;
-      session->subscriptions = g_list_append(session->subscriptions, sub);
+      uint8_t st = add_oca_subscription(
+        session, emitter_ono, 1, 1, true, prop_level, prop_idx,
+        sub_ono, sub_level, sub_idx, ctx, ctx_len
+      );
+      if (st != OCA_STATUS_OK)
+        return st;
 
       *out_pcount = 0;
       return OCA_STATUS_OK;
