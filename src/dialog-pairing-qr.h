@@ -9,3 +9,4 @@
 #include "remote-server.h"
 
 void dialog_pairing_qr_show(GtkWindow *parent, struct remote_server *server);
+void dialog_pairing_qr_close_for_server(struct remote_server *server);

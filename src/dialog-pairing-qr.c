@@ -183,6 +183,18 @@ static void on_dialog_destroy(GtkWidget *widget, gpointer user_data) {
   g_free(data);
 }
 
+void dialog_pairing_qr_close_for_server(struct remote_server *server) {
+  if (!server || !active_qr_dialog || active_qr_dialog->server != server)
+    return;
+
+  struct qr_dialog_data *data = active_qr_dialog;
+  active_qr_dialog = NULL;
+  data->server = NULL;
+  remote_server_remove_status_listener(server, on_status_updated, data);
+  if (data->dialog)
+    gtk_window_destroy(GTK_WINDOW(data->dialog));
+}
+
 void dialog_pairing_qr_show(GtkWindow *parent, struct remote_server *server) {
   if (!server)
     return;

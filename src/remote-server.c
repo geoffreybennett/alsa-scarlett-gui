@@ -1602,6 +1602,7 @@ void remote_server_free(struct remote_server *server) {
   if (!server)
     return;
 
+  dialog_pairing_qr_close_for_server(server);
   remote_server_stop(server);
   g_list_free_full(server->listeners, g_free);
   server->listeners = NULL;
@@ -1709,7 +1710,12 @@ bool remote_server_start(
 }
 
 void remote_server_stop(struct remote_server *server) {
-  if (!server || !server->running)
+  if (!server)
+    return;
+
+  dialog_pairing_qr_close_for_server(server);
+
+  if (!server->running)
     return;
 
   if (server->meter_timer_id) {

@@ -9,6 +9,7 @@
 /src/tests/test-glow
 /src/tests/test-optional-state
 /src/tests/test-remote-crypto
+/src/tests/test-remote-mdns
 /src/tests/test-remote-server
 /src/vu.b4.alsa-scarlett-gui.desktop
 /.flatpak-builder
