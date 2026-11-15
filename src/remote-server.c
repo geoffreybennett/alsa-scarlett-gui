@@ -891,6 +891,22 @@ static void send_http_error_and_close(
   client_queue_bytes(client, g_bytes_new_take(resp, strlen(resp)));
 }
 
+// Allow only native mobile/desktop WebView origins (no port, no remote host)
+// while rejecting browser pages and local dev servers against CSWSH.
+static bool is_allowed_ws_origin(const char *origin) {
+  static const char *const allowed[] = {
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost",
+    "ionic://localhost",
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS(allowed); i++) {
+    if (g_ascii_strcasecmp(origin, allowed[i]) == 0)
+      return true;
+  }
+  return false;
+}
+
 static bool handle_ws_handshake(struct remote_client *client) {
   const char *raw = (const char *)client->ws_buf->data;
   gssize raw_len = (gssize)client->ws_buf->len;
@@ -936,11 +952,23 @@ static bool handle_ws_handshake(struct remote_client *client) {
 
   char *sec_key = NULL;
   char *sec_proto = NULL;
-  bool has_origin = false;
+  char *origin = NULL;
+  bool bad_origin = false;
+  bool dup_origin = false;
 
   for (int i = 1; lines[i]; i++) {
     if (g_ascii_strncasecmp(lines[i], "Origin:", 7) == 0) {
-      has_origin = true;
+      const char *v = lines[i] + 7;
+      while (*v == ' ' || *v == '\t')
+        v++;
+      if (origin) {
+        bad_origin = true;
+        dup_origin = true;
+      } else {
+        origin = g_strstrip(g_strdup(v));
+        if (!is_allowed_ws_origin(origin))
+          bad_origin = true;
+      }
     } else if (g_ascii_strncasecmp(lines[i], "Sec-WebSocket-Key:", 18) == 0) {
       const char *v = lines[i] + 18;
       while (*v == ' ' || *v == '\t')
@@ -963,14 +991,21 @@ static bool handle_ws_handshake(struct remote_client *client) {
   }
   g_strfreev(lines);
 
-  if (has_origin) {
-    g_warning("remote_server: Rejected cross-origin WebSocket request");
+  if (bad_origin) {
+    g_warning(
+      "remote_server: Rejected cross-origin WebSocket request (%s: %.128s)",
+      dup_origin ? "duplicate Origin" : "Origin",
+      origin ? origin : ""
+    );
+    g_free(origin);
     g_free(req_path);
     g_free(sec_key);
     g_free(sec_proto);
     send_http_error_and_close(client, "403 Forbidden");
     return true;
   }
+  g_free(origin);
+  origin = NULL;
 
   if (!sec_key || !*sec_key) {
     g_free(req_path);

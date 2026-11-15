@@ -496,14 +496,46 @@ int main(void) {
   uint16_t insec_port = remote_server_get_port(server);
   uint16_t sec_port = remote_server_get_secure_port(server);
 
-  // 1. Origin header must be rejected with 403 Forbidden (CSWSH)
-  char *evil_resp = ws_handshake(insec_port, "/", "https://evil.example", NULL, NULL);
-  if (strstr(evil_resp, "101 Switching Protocols") != NULL ||
-      strstr(evil_resp, "403 Forbidden") == NULL) {
-    fprintf(stderr, "FAIL: CSWSH expected 403 Forbidden, got: %s\n", evil_resp);
-    fails++;
+  // 1. Browser / CSWSH origins must be rejected with 403 Forbidden, while
+  // native mobile/desktop WebView localhost origins must be accepted
+  static const char *const bad_origins[] = {
+    "https://evil.example",
+    "null",
+    "http://localhost:3000",
+    "http://127.0.0.1",
+    "file://",
+    "http://localhost\r\nOrigin: https://evil.example",
+  };
+  for (size_t i = 0; i < sizeof(bad_origins) / sizeof(bad_origins[0]); i++) {
+    char *resp = ws_handshake(insec_port, "/", bad_origins[i], NULL, NULL);
+    if (strstr(resp, "101 Switching Protocols") != NULL ||
+        strstr(resp, "403 Forbidden") == NULL) {
+      fprintf(
+        stderr, "FAIL: CSWSH origin '%s' expected 403 Forbidden, got: %s\n",
+        bad_origins[i], resp
+      );
+      fails++;
+    }
+    g_free(resp);
   }
-  g_free(evil_resp);
+
+  static const char *const good_origins[] = {
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost",
+    "ionic://localhost",
+  };
+  for (size_t i = 0; i < sizeof(good_origins) / sizeof(good_origins[0]); i++) {
+    char *resp = ws_handshake(insec_port, "/", good_origins[i], NULL, NULL);
+    if (strstr(resp, "101 Switching Protocols") == NULL) {
+      fprintf(
+        stderr, "FAIL: WebView origin '%s' expected 101 Switching Protocols, got: %s\n",
+        good_origins[i], resp
+      );
+      fails++;
+    }
+    g_free(resp);
+  }
 
   // 2a. RFC 6455 control frame > 125 bytes (200B Ping) must close connection
   int fd = -1;
