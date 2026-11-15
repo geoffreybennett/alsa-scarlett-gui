@@ -36,7 +36,7 @@ static void on_approve_pending_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
   struct remote_tab_data *data = user_data;
   if (data && data->card && data->card->remote_server) {
-    remote_server_approve_pending_client(data->card->remote_server);
+    remote_server_begin_qr_scanning(data->card->remote_server);
     GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(button));
     dialog_pairing_qr_show(GTK_WINDOW(root), data->card->remote_server);
   }

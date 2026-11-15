@@ -1750,6 +1750,11 @@ void remote_server_cancel_pending_pairing(struct remote_server *server) {
 
   server->has_pending_approval = false;
   server->pending_client = NULL;
+  server->pending_handle = 0;
+  memset(server->pending_client_pk, 0, sizeof(server->pending_client_pk));
+  memset(server->pending_client_key, 0, sizeof(server->pending_client_key));
+  g_free(server->pending_client_name);
+  server->pending_client_name = NULL;
   memset(server->pending_qr_secret, 0, sizeof(server->pending_qr_secret));
   server->pending_qr_hex[0] = '\0';
 

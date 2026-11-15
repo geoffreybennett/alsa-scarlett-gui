@@ -613,7 +613,7 @@ int main(void) {
     fails++;
   }
 
-  // 3. Pair via QR SendQRData and verify legitimate client auth works end-to-end
+  // 3. Pairing flow: scanning + cancel must NOT trust client or retain pending state
   uint8_t client_pk[32], client_sk[32];
   assert(remote_crypto_kx_keypair(client_pk, client_sk));
   char client_pk_hex[65];
@@ -626,7 +626,38 @@ int main(void) {
   GByteArray *req_params = g_byte_array_new();
   oca_append_blob(req_params, client_pk, 32);
   oca_append_blob(req_params, (const uint8_t *)"TestPhone", 9);
-  GByteArray *req_cmd = build_oca_cmd_rrq(2, 14, 3, 1, 2, req_params->data, req_params->len);
+  GByteArray *req_cmd = build_oca_cmd_rrq(1, 14, 3, 1, 2, req_params->data, req_params->len);
+  g_byte_array_unref(req_params);
+  assert(ws_send_masked(fd, 0x82, req_cmd->data, req_cmd->len));
+  g_byte_array_unref(req_cmd);
+
+  assert(ws_read_frames(fd, rx, 200, &op, payload, &closed));
+  assert(remote_server_has_pending_pairing(server));
+  remote_server_begin_qr_scanning(server);
+  remote_server_cancel_pending_pairing(server);
+
+  if (remote_server_has_pending_pairing(server) ||
+      remote_server_get_pending_client_name(server) != NULL ||
+      remote_server_get_pending_qr_payload(server) != NULL) {
+    fprintf(stderr, "FAIL: canceled QR pairing retained stale pending state\n");
+    fails++;
+  }
+
+  char sec_path[80];
+  snprintf(sec_path, sizeof(sec_path), "/%s", client_pk_hex);
+  char *unauth_sec = ws_handshake(sec_port, sec_path, NULL, NULL, NULL);
+  if (strstr(unauth_sec, "101 Switching Protocols") != NULL ||
+      strstr(unauth_sec, "403 Forbidden") == NULL) {
+    fprintf(stderr, "FAIL: unscanned/canceled client allowed onto secure port\n");
+    fails++;
+  }
+  g_free(unauth_sec);
+
+  // Now complete real QR pairing via SendQRData
+  req_params = g_byte_array_new();
+  oca_append_blob(req_params, client_pk, 32);
+  oca_append_blob(req_params, (const uint8_t *)"TestPhone", 9);
+  req_cmd = build_oca_cmd_rrq(2, 14, 3, 1, 2, req_params->data, req_params->len);
   g_byte_array_unref(req_params);
   assert(ws_send_masked(fd, 0x82, req_cmd->data, req_cmd->len));
   g_byte_array_unref(req_cmd);
@@ -655,8 +686,6 @@ int main(void) {
   g_byte_array_unref(rx);
 
   // 4. Verify legitimate client auth works end-to-end
-  char sec_path[80];
-  snprintf(sec_path, sizeof(sec_path), "/%s", client_pk_hex);
   int fdL = -1;
   GByteArray *rxL = NULL;
   char *rL = ws_handshake(sec_port, sec_path, NULL, &fdL, &rxL);
