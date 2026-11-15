@@ -33,6 +33,10 @@ void remote_server_set_auto_approve(
   struct remote_server *server,
   bool                  auto_approve
 );
+void remote_server_set_bind_address(
+  struct remote_server *server,
+  const char           *bind_address
+);
 
 bool remote_server_has_pending_pairing(struct remote_server *server);
 bool remote_server_is_qr_scanning(struct remote_server *server);

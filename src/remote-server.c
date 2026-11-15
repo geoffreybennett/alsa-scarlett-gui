@@ -1,11 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <gio/gio.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "alsa.h"
 #include "dialog-pairing-qr.h"
@@ -83,6 +88,7 @@ struct remote_server {
   uint16_t                secure_port;
   bool                    running;
   bool                    auto_approve;
+  char                   *bind_address;
 
   uint8_t                 server_pk[REMOTE_CRYPTO_PK_BYTES];
   uint8_t                 server_sk[REMOTE_CRYPTO_SK_BYTES];
@@ -371,6 +377,12 @@ static void load_persisted_state(struct remote_server *server) {
     );
     if (rem_auto)
       server->auto_approve = (strcmp(rem_auto, "true") == 0);
+
+    const char *rem_bind = g_hash_table_lookup(
+      dev_state, "remote_bind_address"
+    );
+    if (rem_bind && *rem_bind && !server->bind_address)
+      server->bind_address = g_strdup(rem_bind);
 
     const char *approved = g_hash_table_lookup(
       dev_state, "remote_approved_keys"
@@ -1314,23 +1326,151 @@ static gboolean on_meter_timer_tick(gpointer user_data) {
   return G_SOURCE_CONTINUE;
 }
 
+static bool is_excluded_iface_name(const char *name) {
+  if (!name)
+    return true;
+  static const char *const prefixes[] = {
+    "docker", "veth", "br-", "virbr", "vmnet", "vboxnet",
+    "tun", "tap", "wg", "tailscale", "zt", "cni", "flannel"
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS(prefixes); i++) {
+    if (g_str_has_prefix(name, prefixes[i]))
+      return true;
+  }
+  return false;
+}
+
+static bool is_private_lan_ipv4(const struct ifaddrs *ifa) {
+  if (!ifa || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+    return false;
+  if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING))
+    return false;
+  if (ifa->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))
+    return false;
+  if (is_excluded_iface_name(ifa->ifa_name))
+    return false;
+
+  uint32_t ip = ntohl(
+    ((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr
+  );
+  if ((ip & 0xff000000u) == 0x0a000000u) // 10.0.0.0/8
+    return true;
+  if ((ip & 0xfff00000u) == 0xac100000u) // 172.16.0.0/12
+    return true;
+  if ((ip & 0xffff0000u) == 0xc0a80000u) // 192.168.0.0/16
+    return true;
+  if ((ip & 0xffff0000u) == 0xa9fe0000u) // 169.254.0.0/16 link-local
+    return true;
+  return false;
+}
+
+static GPtrArray *collect_bind_addresses(
+  const char *override_addr,
+  bool       *use_wildcard
+) {
+  *use_wildcard = false;
+  if (override_addr && strcmp(override_addr, "*") == 0) {
+    *use_wildcard = true;
+    return NULL;
+  }
+
+  GPtrArray *addrs = g_ptr_array_new_with_free_func(g_object_unref);
+  if (override_addr && *override_addr) {
+    GInetAddress *ia = g_inet_address_new_from_string(override_addr);
+    if (ia) {
+      g_ptr_array_add(addrs, ia);
+      return addrs;
+    }
+    g_warning(
+      "remote_server: Invalid bind address '%s', falling back to LAN auto-detect",
+      override_addr
+    );
+  }
+
+  struct ifaddrs *ifaddr = NULL;
+  if (getifaddrs(&ifaddr) == 0) {
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+      if (!is_private_lan_ipv4(ifa))
+        continue;
+      const struct sockaddr_in *sin =
+        (const struct sockaddr_in *)ifa->ifa_addr;
+      char str[INET_ADDRSTRLEN];
+      if (!inet_ntop(AF_INET, &sin->sin_addr, str, sizeof(str)))
+        continue;
+      GInetAddress *ia = g_inet_address_new_from_string(str);
+      if (!ia)
+        continue;
+
+      bool dup = false;
+      for (guint i = 0; i < addrs->len; i++) {
+        if (g_inet_address_equal(ia, g_ptr_array_index(addrs, i))) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup)
+        g_object_unref(ia);
+      else
+        g_ptr_array_add(addrs, ia);
+    }
+    freeifaddrs(ifaddr);
+  }
+
+  if (addrs->len == 0) {
+    g_message(
+      "remote_server: No active LAN IPv4 interfaces found; binding 127.0.0.1 only"
+    );
+    g_ptr_array_add(addrs, g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4));
+  }
+  return addrs;
+}
+
 static GSocketService *bind_port_in_range(
-  uint16_t  start_port,
-  uint16_t  end_port,
-  uint16_t *out_port
+  GPtrArray *addrs,
+  bool       use_wildcard,
+  uint16_t   start_port,
+  uint16_t   end_port,
+  uint16_t  *out_port
 ) {
   for (uint16_t p = start_port; p <= end_port; p++) {
     GSocketService *svc = g_socket_service_new();
     GError *err = NULL;
+    bool all_ok = true;
 
-    if (g_socket_listener_add_inet_port(
-          G_SOCKET_LISTENER(svc), p, NULL, &err
-        )) {
+    if (use_wildcard) {
+      if (!g_socket_listener_add_inet_port(
+            G_SOCKET_LISTENER(svc), p, NULL, &err
+          )) {
+        all_ok = false;
+      }
+    } else {
+      for (guint i = 0; i < addrs->len; i++) {
+        GInetAddress *ia = g_ptr_array_index(addrs, i);
+        GSocketAddress *sa = g_inet_socket_address_new(ia, p);
+        if (!g_socket_listener_add_address(
+              G_SOCKET_LISTENER(svc),
+              sa,
+              G_SOCKET_TYPE_STREAM,
+              G_SOCKET_PROTOCOL_TCP,
+              NULL,
+              NULL,
+              &err
+            )) {
+          all_ok = false;
+          g_object_unref(sa);
+          break;
+        }
+        g_object_unref(sa);
+      }
+    }
+
+    if (all_ok) {
       *out_port = p;
       return svc;
     }
 
     g_clear_error(&err);
+    g_socket_listener_close(G_SOCKET_LISTENER(svc));
     g_object_unref(svc);
   }
   return NULL;
@@ -1358,7 +1498,7 @@ struct remote_server *remote_server_create(struct alsa_card *card) {
   server->card = card;
   server->insecure_port = PORT_RANGE_START;
   server->secure_port = PORT_RANGE_START + 1;
-  server->auto_approve = true;
+  server->auto_approve = false;
   server->approved_keys = g_hash_table_new_full(
     g_str_hash, g_str_equal, g_free, g_free
   );
@@ -1376,6 +1516,7 @@ void remote_server_free(struct remote_server *server) {
   server->listeners = NULL;
   g_hash_table_destroy(server->approved_keys);
   g_free(server->pending_client_name);
+  g_free(server->bind_address);
   memset(server->server_sk, 0, sizeof(server->server_sk));
   g_free(server);
 }
@@ -1398,11 +1539,16 @@ bool remote_server_start(
                       requested_port < PORT_RANGE_END)
                      ? requested_port : PORT_RANGE_START;
 
+  bool use_wildcard = false;
+  GPtrArray *addrs = collect_bind_addresses(server->bind_address, &use_wildcard);
+
   uint16_t insec_port = 0;
   GSocketService *insec_svc = bind_port_in_range(
-    start_p, PORT_RANGE_END - 1, &insec_port
+    addrs, use_wildcard, start_p, PORT_RANGE_END - 1, &insec_port
   );
   if (!insec_svc) {
+    if (addrs)
+      g_ptr_array_unref(addrs);
     g_warning("remote_server: Failed to bind insecure port in [%u, %u]",
               PORT_RANGE_START, PORT_RANGE_END);
     return false;
@@ -1410,14 +1556,30 @@ bool remote_server_start(
 
   uint16_t sec_port = 0;
   GSocketService *sec_svc = bind_port_in_range(
-    insec_port + 1, PORT_RANGE_END, &sec_port
+    addrs, use_wildcard, insec_port + 1, PORT_RANGE_END, &sec_port
   );
   if (!sec_svc) {
+    if (addrs)
+      g_ptr_array_unref(addrs);
     g_socket_listener_close(G_SOCKET_LISTENER(insec_svc));
     g_object_unref(insec_svc);
     g_warning("remote_server: Failed to bind secure port in [%u, %u]",
               insec_port + 1, PORT_RANGE_END);
     return false;
+  }
+
+  if (addrs) {
+    GString *bound_list = g_string_new(NULL);
+    for (guint i = 0; i < addrs->len; i++) {
+      char *s = g_inet_address_to_string(g_ptr_array_index(addrs, i));
+      if (i > 0)
+        g_string_append(bound_list, ", ");
+      g_string_append(bound_list, s);
+      g_free(s);
+    }
+    g_message("remote_server: Binding interfaces [%s]", bound_list->str);
+    g_string_free(bound_list, TRUE);
+    g_ptr_array_unref(addrs);
   }
 
   server->oca_tree = remote_oca_tree_create(server->card);
@@ -1537,6 +1699,17 @@ void remote_server_set_auto_approve(
   server->auto_approve = auto_approve;
   if (auto_approve && server->has_pending_approval)
     remote_server_begin_qr_scanning(server);
+}
+
+void remote_server_set_bind_address(
+  struct remote_server *server,
+  const char           *bind_address
+) {
+  if (!server)
+    return;
+  g_free(server->bind_address);
+  server->bind_address = (bind_address && *bind_address)
+                         ? g_strdup(bind_address) : NULL;
 }
 
 bool remote_server_has_pending_pairing(struct remote_server *server) {

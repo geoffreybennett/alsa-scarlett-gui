@@ -427,6 +427,37 @@ static void oca_append_blob(GByteArray *buf, const uint8_t *data, uint16_t len) 
     g_byte_array_append(buf, data, len);
 }
 
+static bool verify_non_wildcard_listen(uint16_t port) {
+  static const char *const paths[] = { "/proc/net/tcp", "/proc/net/tcp6" };
+  bool found_specific = false;
+  bool found_wildcard = false;
+
+  for (size_t i = 0; i < G_N_ELEMENTS(paths); i++) {
+    FILE *f = fopen(paths[i], "r");
+    if (!f)
+      continue;
+    char line[512];
+    if (!fgets(line, sizeof(line), f)) {
+      fclose(f);
+      continue;
+    }
+    while (fgets(line, sizeof(line), f)) {
+      char addr_hex[65] = {0};
+      unsigned int p = 0, st = 0;
+      if (sscanf(line, "%*d: %64[^:]:%x %*[^ ] %x", addr_hex, &p, &st) == 3 &&
+          p == port && st == 0x0A) {
+        if (strcmp(addr_hex, "00000000") == 0 ||
+            strcmp(addr_hex, "00000000000000000000000000000000") == 0)
+          found_wildcard = true;
+        else
+          found_specific = true;
+      }
+    }
+    fclose(f);
+  }
+  return found_specific && !found_wildcard;
+}
+
 int main(void) {
   init_client_crypto();
   assert(remote_crypto_init());
@@ -444,6 +475,23 @@ int main(void) {
   assert(server != NULL);
   int fails = 0;
 
+  // 0a. Default auto_approve MUST be false
+  if (remote_server_get_auto_approve(server)) {
+    fprintf(stderr, "FAIL: auto_approve defaults to true (must be false)\n");
+    fails++;
+  }
+
+  // 0b. Default bind MUST NOT listen on wildcard 0.0.0.0 or ::
+  assert(remote_server_start(server, 59150));
+  if (!verify_non_wildcard_listen(remote_server_get_port(server)) ||
+      !verify_non_wildcard_listen(remote_server_get_secure_port(server))) {
+    fprintf(stderr, "FAIL: default remote server bound wildcard 0.0.0.0 or ::\n");
+    fails++;
+  }
+  remote_server_stop(server);
+
+  // Use explicit loopback binding for deterministic local protocol tests
+  remote_server_set_bind_address(server, "127.0.0.1");
   assert(remote_server_start(server, 59100));
   uint16_t insec_port = remote_server_get_port(server);
   uint16_t sec_port = remote_server_get_secure_port(server);
