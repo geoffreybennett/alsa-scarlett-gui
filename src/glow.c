@@ -227,6 +227,9 @@ void init_routing_level_indices(struct alsa_card *card) {
 
 // get the cached level meter index for a routing sink
 int get_routing_snk_level_index(struct routing_snk *r_snk) {
+  if (!r_snk)
+    return -1;
+
   return r_snk->level_index;
 }
 
@@ -236,6 +239,9 @@ static struct routing_src *get_snk_source(
   struct alsa_card   *card,
   struct routing_snk *r_snk
 ) {
+  if (!card || !r_snk || !card->routing_srcs)
+    return NULL;
+
   int src_id = r_snk->effective_source_idx;
 
   if (src_id <= 0)
@@ -262,22 +268,49 @@ double get_routing_src_level(
   struct routing_src *r_src,
   int                *known
 ) {
-  if (known)
-    *known = 1;
-
-  if (r_src->port_category == PC_OFF)
+  if (!card || !r_src) {
+    if (known)
+      *known = 0;
     return LEVEL_DB_MIN;
+  }
 
-  if (r_src->level_index >= 0)
+  if (r_src->port_category == PC_OFF) {
+    if (known)
+      *known = 1;
+    return LEVEL_DB_MIN;
+  }
+
+  if (!card->routing_levels || card->routing_levels_count <= 0) {
+    if (known)
+      *known = 0;
+    return LEVEL_DB_MIN;
+  }
+
+  if (r_src->level_index >= 0) {
+    if (r_src->level_index >= card->routing_levels_count) {
+      if (known)
+        *known = 0;
+      return LEVEL_DB_MIN;
+    }
+    if (known)
+      *known = 1;
     return card->routing_levels[r_src->level_index];
+  }
 
-  for (int i = 0; i < card->routing_snks->len; i++) {
-    struct routing_snk *r_snk = &g_array_index(
-      card->routing_snks, struct routing_snk, i
-    );
+  if (card->routing_snks) {
+    for (int i = 0; i < card->routing_snks->len; i++) {
+      struct routing_snk *r_snk = &g_array_index(
+        card->routing_snks, struct routing_snk, i
+      );
 
-    if (r_snk->effective_source_idx == r_src->id && r_snk->level_index >= 0)
-      return card->routing_levels[r_snk->level_index];
+      if (r_snk->effective_source_idx == r_src->id &&
+          r_snk->level_index >= 0 &&
+          r_snk->level_index < card->routing_levels_count) {
+        if (known)
+          *known = 1;
+        return card->routing_levels[r_snk->level_index];
+      }
+    }
   }
 
   if (known)
@@ -295,19 +328,38 @@ double get_routing_snk_level(
   struct routing_snk *r_snk,
   int                *known
 ) {
-  if (known)
-    *known = 1;
+  if (!card || !r_snk || !card->routing_levels ||
+      card->routing_levels_count <= 0) {
+    if (known)
+      *known = 0;
+    return LEVEL_DB_MIN;
+  }
 
-  if (r_snk->level_index >= 0)
+  if (r_snk->level_index >= 0) {
+    if (r_snk->level_index >= card->routing_levels_count) {
+      if (known)
+        *known = 0;
+      return LEVEL_DB_MIN;
+    }
+    if (known)
+      *known = 1;
     return card->routing_levels[r_snk->level_index];
+  }
 
   struct routing_src *r_src = get_snk_source(card, r_snk);
 
-  if (!r_src)
+  if (!r_src) {
+    if (known)
+      *known = 1;
     return LEVEL_DB_MIN;
+  }
 
-  if (r_src->level_index >= 0)
+  if (r_src->level_index >= 0 &&
+      r_src->level_index < card->routing_levels_count) {
+    if (known)
+      *known = 1;
     return card->routing_levels[r_src->level_index];
+  }
 
   if (known)
     *known = 0;
@@ -320,7 +372,7 @@ double get_routing_src_level_db(
   struct alsa_card   *card,
   struct routing_src *r_src
 ) {
-  if (!card->routing_levels)
+  if (!card || !r_src || !card->routing_levels)
     return LEVEL_DB_MIN;
 
   return get_routing_src_level(card, r_src, NULL);

@@ -18,6 +18,7 @@
 #include "dsp-state.h"
 #include "hw-io-availability.h"
 #include "presets.h"
+#include "remote-server.h"
 
 #define MAJOR_HWDEP_VERSION_SCARLETT2 1
 #define MAJOR_HWDEP_VERSION_FCP 2
@@ -517,6 +518,9 @@ static void alsa_get_elem_int_range(struct alsa_elem *elem) {
 
 // get the number of items this enum element has
 int alsa_get_item_count(struct alsa_elem *elem) {
+  if (!elem || !elem->card || elem->type != SND_CTL_ELEM_TYPE_ENUMERATED)
+    return 0;
+
   if (elem->card->num == SIMULATED_CARD_NUM || elem->is_simulated)
     return elem->item_count;
 
@@ -524,25 +528,36 @@ int alsa_get_item_count(struct alsa_elem *elem) {
 
   snd_ctl_elem_info_alloca(&elem_info);
   snd_ctl_elem_info_set_numid(elem_info, elem->numid);
-  snd_ctl_elem_info(elem->card->handle, elem_info);
+  if (snd_ctl_elem_info(elem->card->handle, elem_info) < 0 ||
+      snd_ctl_elem_info_get_type(elem_info) != SND_CTL_ELEM_TYPE_ENUMERATED)
+    return 0;
 
   return snd_ctl_elem_info_get_items(elem_info);
 }
 
 // get the name of an item of the given enum element
 char *alsa_get_item_name(struct alsa_elem *elem, int i) {
-  if (elem->card->num == SIMULATED_CARD_NUM || elem->is_simulated)
+  if (!elem || !elem->card || elem->type != SND_CTL_ELEM_TYPE_ENUMERATED ||
+      i < 0)
+    return NULL;
+
+  if (elem->card->num == SIMULATED_CARD_NUM || elem->is_simulated) {
+    if (!elem->item_names || i >= elem->item_count || !elem->item_names[i])
+      return NULL;
     return strdup(elem->item_names[i]);
+  }
 
   snd_ctl_elem_info_t *elem_info;
 
   snd_ctl_elem_info_alloca(&elem_info);
   snd_ctl_elem_info_set_numid(elem_info, elem->numid);
   snd_ctl_elem_info_set_item(elem_info, i);
-  snd_ctl_elem_info(elem->card->handle, elem_info);
+  if (snd_ctl_elem_info(elem->card->handle, elem_info) < 0 ||
+      snd_ctl_elem_info_get_type(elem_info) != SND_CTL_ELEM_TYPE_ENUMERATED)
+    return NULL;
 
   const char *name = snd_ctl_elem_info_get_item_name(elem_info);
-  return strdup(name);
+  return name ? strdup(name) : NULL;
 }
 
 // get the bytes data from a BYTES element
@@ -1386,7 +1401,13 @@ void alsa_get_routing_controls(struct alsa_card *card) {
 }
 
 void alsa_elem_change(struct alsa_elem *elem) {
-  if (!elem || !elem->callbacks)
+  if (!elem)
+    return;
+
+  if (elem->card && elem->card->remote_server)
+    remote_server_notify_elem_changed(elem->card->remote_server, elem);
+
+  if (!elem->callbacks)
     return;
 
   for (GList *l = elem->callbacks; l; l = l->next) {
@@ -1401,6 +1422,11 @@ void alsa_elem_change(struct alsa_elem *elem) {
 
 static void card_destroy_callback(void *data) {
   struct alsa_card *card = data;
+
+  if (card->remote_server) {
+    remote_server_free(card->remote_server);
+    card->remote_server = NULL;
+  }
 
   // cancel the levels timer first to prevent it firing with freed data
   if (card->levels_timer) {

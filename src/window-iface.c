@@ -24,6 +24,7 @@
 #include "window-routing.h"
 #include "window-startup.h"
 #include "optional-controls.h"
+#include "remote-server.h"
 
 static GtkWidget *no_cards_window;
 static int window_count;
@@ -167,6 +168,9 @@ static void teardown_main_window_state(struct alsa_card *card) {
     g_source_remove(card->levels_timer);
     card->levels_timer = 0;
   }
+
+  if (card->remote_server)
+    remote_server_stop(card->remote_server);
 
   routing_levels_cleanup(card);
   cleanup_gain_widget_lists(card);

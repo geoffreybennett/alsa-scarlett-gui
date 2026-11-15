@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <errno.h>
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "optional-state.h"
 
@@ -39,19 +43,112 @@ static char *get_state_path(const char *serial) {
   return path;
 }
 
-// Create the config directory if it doesn't exist
+// Ensure directory or file is inaccessible to group/others
+static void harden_mode(const char *path, mode_t target_mode) {
+  struct stat st;
+  if (g_stat(path, &st) == 0 && (st.st_mode & 0777) != target_mode)
+    g_chmod(path, (int)target_mode);
+}
+
+// Ensure existing config directory and state file have private permissions
+static void harden_state_permissions(const char *path) {
+  char *config_dir = get_config_dir();
+  harden_mode(config_dir, 0700);
+  g_free(config_dir);
+  harden_mode(path, 0600);
+}
+
+// Create the config directory if it doesn't exist with private 0700 mode
 // Returns 0 on success, -1 on error
 static int ensure_config_dir(void) {
   char *config_dir = get_config_dir();
   int ret = 0;
 
-  if (g_mkdir_with_parents(config_dir, 0755) < 0) {
+  if (g_mkdir_with_parents(config_dir, 0700) < 0) {
     g_warning("Failed to create config directory: %s", config_dir);
     ret = -1;
+  } else {
+    harden_mode(config_dir, 0700);
   }
 
   g_free(config_dir);
   return ret;
+}
+
+// Atomically write state file with strict 0600 permissions (no TOCTOU window)
+static gboolean write_file_private(
+  const char  *path,
+  const char  *data,
+  gsize        len,
+  GError     **error
+) {
+  char *tmp_path = g_strdup_printf("%s.XXXXXX", path);
+  int fd = g_mkstemp(tmp_path);
+  if (fd < 0) {
+    int err = errno;
+    g_set_error(
+      error, G_FILE_ERROR, g_file_error_from_errno(err),
+      "Failed to create temporary file %s: %s", tmp_path, g_strerror(err)
+    );
+    g_free(tmp_path);
+    return FALSE;
+  }
+
+  if (fchmod(fd, 0600) < 0) {
+    int err = errno;
+    g_set_error(
+      error, G_FILE_ERROR, g_file_error_from_errno(err),
+      "Failed to set permissions on %s: %s", tmp_path, g_strerror(err)
+    );
+    close(fd);
+    g_unlink(tmp_path);
+    g_free(tmp_path);
+    return FALSE;
+  }
+
+  gsize off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, data + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      int err = errno;
+      g_set_error(
+        error, G_FILE_ERROR, g_file_error_from_errno(err),
+        "Failed to write %s: %s", tmp_path, g_strerror(err)
+      );
+      close(fd);
+      g_unlink(tmp_path);
+      g_free(tmp_path);
+      return FALSE;
+    }
+    off += (gsize)n;
+  }
+
+  if (close(fd) < 0) {
+    int err = errno;
+    g_set_error(
+      error, G_FILE_ERROR, g_file_error_from_errno(err),
+      "Failed to close %s: %s", tmp_path, g_strerror(err)
+    );
+    g_unlink(tmp_path);
+    g_free(tmp_path);
+    return FALSE;
+  }
+
+  if (g_rename(tmp_path, path) < 0) {
+    int err = errno;
+    g_set_error(
+      error, G_FILE_ERROR, g_file_error_from_errno(err),
+      "Failed to rename %s to %s: %s", tmp_path, path, g_strerror(err)
+    );
+    g_unlink(tmp_path);
+    g_free(tmp_path);
+    return FALSE;
+  }
+
+  g_free(tmp_path);
+  return TRUE;
 }
 
 // Free a pending entry
@@ -81,6 +178,7 @@ GHashTable *optional_state_load(struct alsa_card *card, const char *section) {
     return NULL;
   }
 
+  harden_state_permissions(path);
   g_free(path);
 
   // create hash table for values
@@ -151,11 +249,18 @@ static gboolean flush_pending_saves(gpointer user_data) {
       );
     }
 
-    // save to file
-    if (!g_key_file_save_to_file(key_file, path, &error)) {
-      g_warning("Failed to save state file %s: %s", path, error->message);
-      g_error_free(error);
+    // save to file atomically with strict 0600 permissions
+    gsize len = 0;
+    gchar *data = g_key_file_to_data(key_file, &len, &error);
+    if (!data || !write_file_private(path, data, len, &error)) {
+      g_warning(
+        "Failed to save state file %s: %s",
+        path,
+        error ? error->message : "unknown"
+      );
+      g_clear_error(&error);
     }
+    g_free(data);
 
     g_key_file_free(key_file);
     g_free(path);
