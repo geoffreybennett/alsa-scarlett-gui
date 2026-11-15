@@ -471,17 +471,15 @@ int main(void) {
     .name = "Scarlett 2i2 4th Gen Test"
   };
 
+  // Legacy config key remote_auto_approve=true MUST be ignored cleanly
+  optional_state_save(&card, CONFIG_SECTION_DEVICE, "remote_auto_approve", "true");
+  pump_ms(150);
+
   struct remote_server *server = remote_server_create(&card);
   assert(server != NULL);
   int fails = 0;
 
-  // 0a. Default auto_approve MUST be false
-  if (remote_server_get_auto_approve(server)) {
-    fprintf(stderr, "FAIL: auto_approve defaults to true (must be false)\n");
-    fails++;
-  }
-
-  // 0b. Default bind MUST NOT listen on wildcard 0.0.0.0 or ::
+  // 0a. Default bind MUST NOT listen on wildcard 0.0.0.0 or ::
   assert(remote_server_start(server, 59150));
   if (!verify_non_wildcard_listen(remote_server_get_port(server)) ||
       !verify_non_wildcard_listen(remote_server_get_secure_port(server))) {
@@ -664,7 +662,25 @@ int main(void) {
   g_byte_array_unref(req_cmd);
 
   assert(ws_read_frames(fd, rx, 200, &op, payload, &closed));
-  assert(remote_server_has_pending_pairing(server));
+  if (!remote_server_has_pending_pairing(server) ||
+      remote_server_is_qr_scanning(server)) {
+    fprintf(
+      stderr,
+      "FAIL: new client must start pending desktop approval even if legacy "
+      "remote_auto_approve=true\n"
+    );
+    fails++;
+  }
+  char sec_path[80];
+  snprintf(sec_path, sizeof(sec_path), "/%s", client_pk_hex);
+  char *premature_sec = ws_handshake(sec_port, sec_path, NULL, NULL, NULL);
+  if (strstr(premature_sec, "101 Switching Protocols") != NULL ||
+      strstr(premature_sec, "403 Forbidden") == NULL) {
+    fprintf(stderr, "FAIL: unverified client bypassed QR onto secure port\n");
+    fails++;
+  }
+  g_free(premature_sec);
+
   remote_server_begin_qr_scanning(server);
   remote_server_cancel_pending_pairing(server);
 
@@ -675,8 +691,6 @@ int main(void) {
     fails++;
   }
 
-  char sec_path[80];
-  snprintf(sec_path, sizeof(sec_path), "/%s", client_pk_hex);
   char *unauth_sec = ws_handshake(sec_port, sec_path, NULL, NULL, NULL);
   if (strstr(unauth_sec, "101 Switching Protocols") != NULL ||
       strstr(unauth_sec, "403 Forbidden") == NULL) {

@@ -28,11 +28,6 @@ uint16_t remote_server_get_secure_port(struct remote_server *server);
 const char *remote_server_get_mdns_name(struct remote_server *server);
 const char *remote_server_get_public_key_hex(struct remote_server *server);
 
-bool remote_server_get_auto_approve(struct remote_server *server);
-void remote_server_set_auto_approve(
-  struct remote_server *server,
-  bool                  auto_approve
-);
 void remote_server_set_bind_address(
   struct remote_server *server,
   const char           *bind_address
@@ -44,7 +39,6 @@ const char *remote_server_get_pending_qr_payload(struct remote_server *server);
 const char *remote_server_get_pending_client_name(struct remote_server *server);
 void remote_server_begin_qr_scanning(struct remote_server *server);
 void remote_server_cancel_pending_pairing(struct remote_server *server);
-void remote_server_approve_pending_client(struct remote_server *server);
 
 int remote_server_get_connected_client_count(struct remote_server *server);
 GList *remote_server_get_client_names(struct remote_server *server);

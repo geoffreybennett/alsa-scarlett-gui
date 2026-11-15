@@ -15,18 +15,11 @@ struct remote_tab_data {
   struct alsa_card *card;
   GtkWidget        *enable_switch;
   GtkWidget        *status_label;
-  GtkWidget        *auto_approve_switch;
   GtkWidget        *qr_button;
   GtkWidget        *clients_box;
 };
 
 static void on_enable_toggled(
-  GObject    *gobject,
-  GParamSpec *pspec,
-  gpointer    user_data
-);
-
-static void on_auto_approve_toggled(
   GObject    *gobject,
   GParamSpec *pspec,
   gpointer    user_data
@@ -48,7 +41,6 @@ static void update_tab_ui(struct remote_tab_data *data) {
 
   struct remote_server *server = data->card->remote_server;
   bool running = remote_server_is_running(server);
-  bool auto_app = remote_server_get_auto_approve(server);
 
   g_signal_handlers_block_by_func(
     data->enable_switch, G_CALLBACK(on_enable_toggled), data
@@ -56,14 +48,6 @@ static void update_tab_ui(struct remote_tab_data *data) {
   gtk_switch_set_active(GTK_SWITCH(data->enable_switch), running);
   g_signal_handlers_unblock_by_func(
     data->enable_switch, G_CALLBACK(on_enable_toggled), data
-  );
-
-  g_signal_handlers_block_by_func(
-    data->auto_approve_switch, G_CALLBACK(on_auto_approve_toggled), data
-  );
-  gtk_switch_set_active(GTK_SWITCH(data->auto_approve_switch), auto_app);
-  g_signal_handlers_unblock_by_func(
-    data->auto_approve_switch, G_CALLBACK(on_auto_approve_toggled), data
   );
 
   if (running) {
@@ -190,23 +174,6 @@ static void on_enable_toggled(
   update_tab_ui(data);
 }
 
-static void on_auto_approve_toggled(
-  GObject    *gobject,
-  GParamSpec *pspec,
-  gpointer    user_data
-) {
-  (void)pspec;
-  struct remote_tab_data *data = user_data;
-  gboolean active = gtk_switch_get_active(GTK_SWITCH(gobject));
-
-  remote_server_set_auto_approve(data->card->remote_server, active);
-  optional_state_save(
-    data->card, CONFIG_SECTION_DEVICE, "remote_auto_approve",
-    active ? "true" : "false"
-  );
-  update_tab_ui(data);
-}
-
 static void on_qr_button_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
   struct remote_tab_data *data = user_data;
@@ -275,39 +242,7 @@ void add_remote_tab(GtkWidget *notebook, struct alsa_card *card) {
 
   config_append_separator(GTK_BOX(content));
 
-  // 3. Auto-approve LAN devices switch
-  GtkWidget *row2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_box_append(
-    GTK_BOX(row2),
-    config_bold_label("Auto-aprobar clientes en la red local")
-  );
-
-  GtkWidget *sw_auto = gtk_switch_new();
-  data->auto_approve_switch = sw_auto;
-  gtk_switch_set_active(
-    GTK_SWITCH(sw_auto),
-    remote_server_get_auto_approve(card->remote_server)
-  );
-  gtk_widget_set_valign(sw_auto, GTK_ALIGN_CENTER);
-  gtk_box_append(GTK_BOX(row2), sw_auto);
-  gtk_box_append(GTK_BOX(content), row2);
-
-  gtk_box_append(
-    GTK_BOX(content),
-    config_wrapped_help_label(
-      "Si está activo, cualquier teléfono conectado a tu red Wi-Fi podrá "
-      "vincularse directamente con un toque sin necesidad de escanear el QR.",
-      60
-    )
-  );
-
-  g_signal_connect(
-    sw_auto, "notify::active", G_CALLBACK(on_auto_approve_toggled), data
-  );
-
-  config_append_separator(GTK_BOX(content));
-
-  // 4. QR Code Pairing Button
+  // 3. QR Code Pairing Button
   GtkWidget *row3 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_box_append(
     GTK_BOX(row3), config_bold_label("Vincular Dispositivo (Código QR)")

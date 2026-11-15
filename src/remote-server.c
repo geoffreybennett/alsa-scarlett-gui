@@ -89,7 +89,6 @@ struct remote_server {
   uint16_t                insecure_port;
   uint16_t                secure_port;
   bool                    running;
-  bool                    auto_approve;
   char                   *bind_address;
 
   uint8_t                 server_pk[REMOTE_CRYPTO_PK_BYTES];
@@ -382,12 +381,6 @@ static void load_persisted_state(struct remote_server *server) {
       have_keypair = true;
     }
 
-    const char *rem_auto = g_hash_table_lookup(
-      dev_state, "remote_auto_approve"
-    );
-    if (rem_auto)
-      server->auto_approve = (strcmp(rem_auto, "true") == 0);
-
     const char *rem_bind = g_hash_table_lookup(
       dev_state, "remote_bind_address"
     );
@@ -599,12 +592,8 @@ static void on_auth_request_approval(
   g_free(server->pending_client_name);
   server->pending_client_name = decoded_name;
 
-  bool fast_qr = server->auto_approve ||
-                 g_hash_table_contains(server->approved_keys, norm_hex);
-  if (fast_qr)
-    approve_client_key(server, norm_hex, server->pending_client_name);
-
-  const char *next_state = fast_qr ? "scanning" : "pending";
+  const char *next_state = g_hash_table_contains(server->approved_keys, norm_hex)
+                         ? "scanning" : "pending";
   remote_oca_send_string_response(
     client->oca_session, handle, OCA_STATUS_OK, next_state
   );
@@ -1041,7 +1030,7 @@ static bool handle_ws_handshake(struct remote_client *client) {
     const char *known_name = g_hash_table_lookup(
       server->approved_keys, norm_hex
     );
-    if (!server->auto_approve && !known_name) {
+    if (!known_name) {
       g_free(req_path);
       g_free(sec_key);
       g_free(sec_proto);
@@ -1624,7 +1613,6 @@ struct remote_server *remote_server_create(struct alsa_card *card) {
   server->card = card;
   server->insecure_port = PORT_RANGE_START;
   server->secure_port = PORT_RANGE_START + 1;
-  server->auto_approve = false;
   server->approved_keys = g_hash_table_new_full(
     g_str_hash, g_str_equal, g_free, g_free
   );
@@ -1818,21 +1806,6 @@ const char *remote_server_get_public_key_hex(struct remote_server *server) {
   return server ? server->server_pk_hex : "";
 }
 
-bool remote_server_get_auto_approve(struct remote_server *server) {
-  return server ? server->auto_approve : false;
-}
-
-void remote_server_set_auto_approve(
-  struct remote_server *server,
-  bool                  auto_approve
-) {
-  if (!server)
-    return;
-  server->auto_approve = auto_approve;
-  if (auto_approve && server->has_pending_approval)
-    remote_server_begin_qr_scanning(server);
-}
-
 void remote_server_set_bind_address(
   struct remote_server *server,
   const char           *bind_address
@@ -1892,16 +1865,6 @@ void remote_server_cancel_pending_pairing(struct remote_server *server) {
 
   set_onboarding_state(server, "ready");
   notify_status_listeners(server);
-}
-
-void remote_server_approve_pending_client(struct remote_server *server) {
-  if (!server || !server->has_pending_approval)
-    return;
-
-  approve_client_key(
-    server, server->pending_client_key, server->pending_client_name
-  );
-  remote_server_begin_qr_scanning(server);
 }
 
 int remote_server_get_connected_client_count(struct remote_server *server) {
