@@ -3,7 +3,7 @@
 
 PKG_CONFIG ?= pkg-config
 
-TESTS = test-biquad test-remote-crypto
+TESTS = test-biquad test-remote-crypto test-optional-state
 
 # The online update tests need the same libraries as the feature, so
 # they are only built when it is enabled
@@ -13,8 +13,10 @@ ifeq ($(ONLINE_UPDATE),1)
            test-downloaded
 endif
 
-CFLAGS = -I.. -Wall $(shell $(PKG_CONFIG) --cflags glib-2.0)
+CFLAGS = -I.. -Wall -Werror $(shell $(PKG_CONFIG) --cflags glib-2.0)
+GTK_CFLAGS = -I.. -Wall -Werror $(shell $(PKG_CONFIG) --cflags glib-2.0 gio-2.0 gtk4 alsa)
 LDFLAGS = -lm -ldl $(shell $(PKG_CONFIG) --libs glib-2.0)
+GLIB_LIBS = $(shell $(PKG_CONFIG) --libs glib-2.0)
 
 ONLINE_PKGS = gtk4 alsa libsoup-3.0 json-glib-1.0
 ONLINE_CFLAGS = -DHAVE_ONLINE_UPDATE \
@@ -63,5 +65,13 @@ test-downloaded: test-downloaded.c alsa-stubs.c ../online-update.c \
 test-remote-crypto: test-remote-crypto.c ../remote-crypto.c ../remote-crypto.h
 	$(CC) $(CFLAGS) -o $@ test-remote-crypto.c ../remote-crypto.c $(LDFLAGS)
 
+test-optional-state: test-optional-state.c ../optional-state.c ../optional-state.h ../alsa.h
+	$(CC) $(GTK_CFLAGS) -o $@ test-optional-state.c ../optional-state.c $(GLIB_LIBS)
+
 test: $(TESTS)
 	@for t in $(TESTS); do echo "Running $$t..."; ./$$t || exit 1; done
+
+clean:
+	rm -f $(TESTS)
+
+.PHONY: all test clean
