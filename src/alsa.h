@@ -251,8 +251,10 @@ struct alsa_elem {
   long  value;
   long *values;  // cached multi-value integer state
 
-  // for simulated enumerated elements, the items
-  int    item_count;
+  // for enumerated elements, the number of items
+  int item_count;
+
+  // for simulated enumerated elements, the item names
   char **item_names;
 
   // for BYTES type elements

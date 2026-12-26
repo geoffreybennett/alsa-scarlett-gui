@@ -226,11 +226,25 @@ char *alsa_get_elem_name(struct alsa_elem *elem) {
   return strdup(name);
 }
 
+// booleans and enums are used as array indices, but the driver can
+// return anything if it doesn't know the firmware's settings layout, so
+// booleans become 0 or 1, and unknown enum values become 0
+static long alsa_valid_elem_value(struct alsa_elem *elem, long value) {
+  if (elem->type == SND_CTL_ELEM_TYPE_BOOLEAN)
+    return !!value;
+
+  if (elem->type == SND_CTL_ELEM_TYPE_ENUMERATED &&
+      (value < 0 || value >= elem->item_count))
+    return 0;
+
+  return value;
+}
+
 // get the element value
 // boolean, enum, or int all returned as long ints
 long alsa_get_elem_value(struct alsa_elem *elem) {
   if (elem->card->num == SIMULATED_CARD_NUM || elem->is_simulated)
-    return elem->value;
+    return alsa_valid_elem_value(elem, elem->value);
 
   snd_ctl_elem_value_t *elem_value;
 
@@ -240,9 +254,13 @@ long alsa_get_elem_value(struct alsa_elem *elem) {
 
   int type = elem->type;
   if (type == SND_CTL_ELEM_TYPE_BOOLEAN) {
-    return snd_ctl_elem_value_get_boolean(elem_value, elem->index);
+    return alsa_valid_elem_value(
+      elem, snd_ctl_elem_value_get_boolean(elem_value, elem->index)
+    );
   } else if (type == SND_CTL_ELEM_TYPE_ENUMERATED) {
-    return snd_ctl_elem_value_get_enumerated(elem_value, elem->index);
+    return alsa_valid_elem_value(
+      elem, snd_ctl_elem_value_get_enumerated(elem_value, elem->index)
+    );
   } else if (type == SND_CTL_ELEM_TYPE_INTEGER) {
     return snd_ctl_elem_value_get_integer(elem_value, elem->index);
   } else {
@@ -729,6 +747,9 @@ static void alsa_get_elem(struct alsa_card *card, int numid) {
 
   alsa_get_elem_tlv(&alsa_elem);
 
+  if (alsa_elem.type == SND_CTL_ELEM_TYPE_ENUMERATED)
+    alsa_elem.item_count = alsa_get_item_count(&alsa_elem);
+
   // get integer range if not set by TLV
   if (alsa_elem.type == SND_CTL_ELEM_TYPE_INTEGER &&
       alsa_elem.min_val >= alsa_elem.max_val)
@@ -917,6 +938,11 @@ static void get_routing_snks(struct alsa_card *card) {
       continue;
 
     if (!is_elem_routing_snk(elem))
+      continue;
+
+    // Skip sinks that can select more sources than the card has; they
+    // belong to a different interface
+    if (alsa_get_item_count(elem) > card->routing_srcs->len)
       continue;
 
     elem->is_routing_snk = 1;
