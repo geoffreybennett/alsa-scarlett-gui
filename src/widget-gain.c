@@ -20,7 +20,6 @@ static const double level_colours[] = {
 struct gain {
   struct alsa_elem *elem;
   struct alsa_elem *direct_monitor_elem;
-  struct alsa_elem *monitor_mix_elem[2];
   GtkWidget        *vbox;
   GtkWidget        *dial;
   GtkWidget        *label;
@@ -31,25 +30,15 @@ struct gain {
   struct alsa_elem *elems[MAX_STEREO_GAIN_ELEMS];
   int               elem_count;
   int               syncing;  // flag to prevent infinite callback loops
+
+  // Monitor Mix controls corresponding to each of elems[]
+  struct alsa_elem *monitor_mix_elem[MAX_STEREO_GAIN_ELEMS][2];
 };
 
-static void gain_changed(GtkWidget *widget, struct gain *data) {
-  int value = gtk_dial_get_value(GTK_DIAL(data->dial));
-
-  // Stereo widget: set all controlled elements
-  if (data->elem_count > 1) {
-    data->syncing = 1;
-    for (int i = 0; i < data->elem_count; i++)
-      alsa_set_elem_value(data->elems[i], value);
-    data->syncing = 0;
-    return;
-  }
-
-  // Single element widget
-  alsa_set_elem_value(data->elem, value);
-
-  // check if there is a corresponding Direct Monitor Mix control to
-  // update as well
+// Set one of the controlled elements, and its corresponding Direct
+// Monitor Mix control if there is one and Direct Monitor is enabled
+static void set_gain_elem(struct gain *data, int i, int value) {
+  alsa_set_elem_value(data->elems[i], value);
 
   // Direct Monitor control?
   if (!data->direct_monitor_elem)
@@ -62,12 +51,29 @@ static void gain_changed(GtkWidget *widget, struct gain *data) {
     return;
 
   // Get the corresponding Mix control
-  struct alsa_elem *monitor_mix = data->monitor_mix_elem[direct_monitor - 1];
+  struct alsa_elem *monitor_mix =
+    data->monitor_mix_elem[i][direct_monitor - 1];
   if (!monitor_mix)
     return;
 
   // Update it
   alsa_set_elem_value(monitor_mix, value);
+}
+
+static void gain_changed(GtkWidget *widget, struct gain *data) {
+  int value = gtk_dial_get_value(GTK_DIAL(data->dial));
+
+  // Stereo widget: set all controlled elements
+  if (data->elem_count > 1) {
+    data->syncing = 1;
+    for (int i = 0; i < data->elem_count; i++)
+      set_gain_elem(data, i, value);
+    data->syncing = 0;
+    return;
+  }
+
+  // Single element widget
+  set_gain_elem(data, 0, value);
 }
 
 static void gain_updated(
@@ -147,8 +153,8 @@ static void gain_updated(
 // changed, then the Monitor Mix Playback Volume controls are changed
 // too so that the mix settings are restored when direct monitor is
 // later enabled again.
-static void find_direct_monitor_controls(struct gain *data) {
-  struct alsa_elem *elem = data->elem;
+static void find_direct_monitor_controls(struct gain *data, int elem_num) {
+  struct alsa_elem *elem = data->elems[elem_num];
   GPtrArray *elems = elem->card->elems;
 
   // Card has no direct monitor control?
@@ -181,7 +187,7 @@ static void find_direct_monitor_controls(struct gain *data) {
       return;
 
     data->direct_monitor_elem = direct_monitor_elem;
-    data->monitor_mix_elem[0] = monitor_mix_elem;
+    data->monitor_mix_elem[elem_num][0] = monitor_mix_elem;
 
   // Find the Monitor Mix controls for the 4th Gen 2i2
   } else if (strstr(direct_monitor_elem->name, "Enum")) {
@@ -198,7 +204,7 @@ static void find_direct_monitor_controls(struct gain *data) {
         return;
 
       data->direct_monitor_elem = direct_monitor_elem;
-      data->monitor_mix_elem[i] = monitor_mix_elem;
+      data->monitor_mix_elem[elem_num][i] = monitor_mix_elem;
     }
 
   } else {
@@ -322,7 +328,7 @@ GtkWidget *make_gain_alsa_elem(
 
   init_gain_widget(data, elem, zero_is_off, widget_taper,
                    can_control, show_level);
-  find_direct_monitor_controls(data);
+  find_direct_monitor_controls(data, 0);
 
   return finish_gain_widget(data);
 }
@@ -368,6 +374,8 @@ GtkWidget *make_stereo_gain_alsa_elem(
 
   init_gain_widget(data, elems[0], zero_is_off, widget_taper,
                    can_control, show_level);
+  for (int i = 0; i < elem_count; i++)
+    find_direct_monitor_controls(data, i);
 
   return finish_gain_widget(data);
 }
